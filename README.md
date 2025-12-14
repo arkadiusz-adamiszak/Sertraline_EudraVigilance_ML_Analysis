@@ -21,6 +21,6 @@ Key Libraries: h2o, tidyverse (for data manipulation), ggplot2 (for visualizatio
 📄 License & Citation
 This project supports Open Science in pharmacovigilance. The code is available for research purposes and reproducibility. If you use this code or methodology in your work, please cite the associated manuscript (details in the CITATION file or References section).
 
-All data (.xlsx files with records from EudraVigilance) and the R file to reproduce (or perform a similar) analysis are uploaded in this directory!
+All data (.xlsx files with records from EudraVigilance zipped in EudraVigilance_Sertraline_2004-2025.zip) and the R file (EudraVigilance_Sertraline_AutoML_SHAP.Rmd) to reproduce (or perform a similar) analysis are uploaded in this directory!
 
 _Authors: Anna Sowa, Sylwia Adamiszak, Michał Sowa, Arkadiusz Adamiszak_
