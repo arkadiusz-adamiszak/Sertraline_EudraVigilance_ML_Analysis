@@ -1,0 +1,1084 @@
+```{r}
+# Install if needed
+packages <- c("readxl", "dplyr", "tidyr", "stringr", "purrr", "h2o", "ggplot2", "iml", "data.table", "ggnewscale")
+install.packages(packages, dependencies = TRUE)
+
+# All necessary packages
+library(readxl)
+library(dplyr)
+library(tidyr)
+library(stringr)
+library(purrr)
+library(h2o)
+library(ggplot2)
+library(iml)
+library(data.table)
+library(ggnewscale)
+
+# Good practice is to create folder for specific analysis, create the R project within that directory and keep all the files (including Excel files, .csv and so on) in that folder
+```
+
+```{r}
+# STEP 1: Combining downloaded annual reports into a single data frame
+
+# Download all interested EudraVigilance report, rename files according to the year of report, store all files in the working directory 
+files <- list.files(pattern = "^[0-9]{4}\\.xlsx$")
+files <- files[as.numeric(tools::file_path_sans_ext(files)) %in% 1900:2025] # Adjust the date range to the downloaded data!
+df <- lapply(files, function(f) {
+  year <- as.numeric(tools::file_path_sans_ext(f))
+  read_excel(f) %>% mutate(year = year)
+}) %>% bind_rows()
+```
+
+```{r}
+# STEP 2: Cleaning and standardizing the “reaction” information
+
+# Choosing the column with reported adverse reactions
+reaction_col <- "Reaction List PT (Duration – Outcome - Seriousness Criteria)"
+
+# Removing empty or missing values and duplicates, sorting alphabetically, joining into a single comma-separated string
+clean_join <- function(x) {
+  x <- x[!is.na(x) & x != ""]
+  if (length(x) == 0) return(NA_character_)
+  x <- stringr::str_trim(x)
+  x <- unique(x)
+  x <- sort(x)
+  paste(x, collapse = ", ")
+}
+
+# STEP 3: Cleaning up the database (all necessary data in one row).
+
+# Ensuring that if an official case identifier exists,  rows could be grouped accurately by case
+found_id <- intersect("EU Local Number", names(df))
+use_caseid <- FALSE
+if (length(found_id) > 0) {
+  for (nm in found_id) {
+    if (any(!is.na(df[[nm]]))) {
+      case_col <- nm
+      use_caseid <- TRUE
+      break
+    }
+  }
+}
+
+# If CaseID ("EU Local Number") exists, grouping rows by it
+if (use_caseid) {
+  df2 <- df %>%
+    mutate(!!case_col := as.character(!!sym(case_col))) %>%
+    fill(!!sym(case_col), .direction = "down")
+  
+  out <- df2 %>%
+    group_by(!!sym(case_col)) %>%
+    summarise(
+      reactions = clean_join(.data[[reaction_col]]),
+      .groups = "drop"
+    )
+# If CaseID ("EU Local Number") does not exist, determining cases heuristically
+} else {
+  cols_check <- setdiff(names(df), reaction_col)
+  if (length(cols_check) == 0) {
+    start_flag <- rep(TRUE, nrow(df))
+  } else {
+    start_flag <- df %>% mutate(.start = if_any(all_of(cols_check), ~ !is.na(.))) %>% pull(.start)
+    start_flag[1] <- TRUE
+  }
+
+  grp <- cumsum(start_flag)
+  df2 <- df %>% mutate(.case_grp = grp)
+  
+  out <- df2 %>%
+    group_by(.case_grp) %>%
+    summarise(
+      reactions = clean_join(.data[[reaction_col]]),
+      .groups = "drop"
+    ) %>%
+    mutate(case_id = paste0("case_", .case_grp)) %>%
+    select(case_id, reactions)
+}
+
+# Aggregating additional character columns
+out <- df2 %>%
+  group_by(.data[[case_col]]) %>%
+  summarise(
+    reactions = clean_join(.data[[reaction_col]]),
+    across(.cols = where(is.character) & !all_of(reaction_col), ~ first(.x)),
+    .groups = "drop"
+  )
+
+# STEP 4: Flagging ANY suicide-related adverse reaction
+out <- out %>%
+  mutate(suicide_any_flag = ifelse(
+    str_detect(reactions, regex("\\bsuicid", ignore_case = TRUE)), 1, 0
+  )) # Change to the ADR you are interested in!
+```
+
+```{r}
+# STEP 5: Specifying the drug column
+drug_col <- "Suspect/interacting Drug List (Drug Char - Indication PT - Action taken - [Duration - Dose - Route])"
+
+# Step 6: Defining a function to parse a single row
+# Handling missing data
+parse_drugs_row <- function(s) {
+  if (is.na(s) || s == "") return(tibble(
+    investigated_drug_duration = NA_character_,
+    investigated_drug_dose = NA_character_,
+    other_drugs = NA_character_
+  ))
+
+# Cleaning HTML tags and splitting multiple drugs
+  s2 <- str_replace_all(s, "<[^>]+>", " ")
+  records <- str_split(s2, "\\),\\s*")[[1]] %>% str_trim()
+
+  duration <- NA_character_
+  dose     <- NA_character_
+  all_drugs <- c()
+  
+  for (rec in records) {
+    # Extract drug names inside []
+    drug_match <- str_match(rec, "\\[([^\\]]+)\\]")[,2]
+    if (!is.na(drug_match)) {
+      drugs <- str_split(drug_match, ",\\s*")[[1]] %>% str_trim()
+      all_drugs <- c(all_drugs, drugs)
+      
+      # If one of the drugs is Sertraline
+      if (any(str_detect(drugs, regex("SERTRALINE", ignore_case = TRUE)))) {
+        # Extract last [] inside ()
+        detail_match <- str_match(rec, "\\((.*\\[([^\\]]+)\\].*)\\)")[,3]
+        if (!is.na(detail_match)) {
+          dparts <- str_split(detail_match, "\\s*[–-]\\s*")[[1]] %>% str_trim()
+          if (length(dparts) >= 1) duration <- dparts[1]
+          if (length(dparts) >= 2) dose     <- dparts[2]
+        }
+      }
+    }
+  }
+  
+  # Other drugs
+  other <- setdiff(all_drugs, all_drugs[str_detect(all_drugs, regex("SERTRALINE", ignore_case = TRUE))])
+  other_collapsed <- if (length(other) == 0) NA_character_ else paste(sort(other), collapse = ", ")
+  
+  tibble(
+    investigated_drug_duration = duration,
+    investigated_drug_dose     = dose,
+    other_drugs               = other_collapsed
+  )
+}
+
+# STEP 7: Applying the above function to the dataset
+out <- out %>%
+  mutate(parsed_drugs = map(.data[[drug_col]], parse_drugs_row)) %>%
+  unnest_wider(parsed_drugs)
+
+# STEP 8: Cleaning up “NOT AVAILABLE” and standardizing units
+
+out <- out %>%
+  mutate(across(where(is.character), ~ na_if(.x, "NOT AVAILABLE")))
+
+# --- Standardizing investigated_drug_dose to mg ---
+convert_to_mg <- function(x) {
+  if (is.na(x) || x == "") return(NA_real_)
+  
+  x <- tolower(x)
+  
+  if (str_detect(x, "\\{df\\}|ml|l\\b")) return(NA_real_)
+  
+  x <- str_replace_all(x, ",", ".")
+  num <- as.numeric(str_extract(x, "\\d*\\.?\\d+"))
+  if (is.na(num)) return(NA_real_)
+  
+  if (str_detect(x, "mg")) val <- num
+  else if (str_detect(x, "g")) val <- num * 1000
+  else if (str_detect(x, "µg|mcg|ug")) val <- num / 1000
+  else if (str_detect(x, "kg")) val <- num * 1e6
+  else val <- num
+  return(val)
+}
+
+out <- out %>%
+  mutate(
+    investigated_drug_dose_mg = map_dbl(investigated_drug_dose, convert_to_mg)
+  )
+
+# --- Standardizing investigated_drug_duration to days ---
+convert_to_days <- function(x) {
+  if (is.na(x) || x == "") return(NA_real_)
+  
+  x <- tolower(x)
+  x <- str_replace_all(x, ",", ".")
+  num <- as.numeric(str_extract(x, "\\d*\\.?\\d+"))
+  if (is.na(num)) return(NA_real_)
+  
+  if (str_detect(x, "day|d\\b")) {
+    val <- num
+  } else if (str_detect(x, "week|wk")) {
+    val <- num * 7
+  } else if (str_detect(x, "month|mo")) {
+    val <- num * 30
+  } else if (str_detect(x, "year|yr|y\\b")) {
+    val <- num * 365
+  } else if (str_detect(x, "hour|hr|h\\b")) {
+    val <- num / 24
+  } else {
+    # Unknown unit — assume days
+    val <- num
+  }
+  return(val)
+}
+
+out <- out %>%
+  mutate(
+    investigated_drug_duration_days = map_dbl(investigated_drug_duration, convert_to_days)
+  )
+
+# STEP 9: Calculating the number of other drugs per record
+out <- out %>%
+  mutate(
+    n_other_drugs = ifelse(is.na(other_drugs), 0,
+                           str_count(other_drugs, ",") + 1)
+  )
+
+# STEP 10: Creating multiple binary columns with TOP 30 suspected drugs
+top30_drugs <- out %>%
+  filter(!is.na(other_drugs)) %>%
+  mutate(tmp = str_to_lower(other_drugs)) %>% 
+  separate_rows(tmp, sep = ",\\s*") %>%
+  count(tmp, sort = TRUE) %>%
+  slice_head(n = 30) %>%
+  pull(tmp)
+
+for (drug in top30_drugs) {
+  clean_name <- str_replace_all(drug, "[^a-z0-9]+", "_")
+  colname <- paste0("drug_", clean_name)
+  
+  out[[colname]] <- ifelse(
+    str_detect(str_to_lower(out$other_drugs), fixed(drug, ignore_case = TRUE)),
+    1, 0
+  )
+}
+
+out <- out %>%
+  mutate(across(starts_with("drug_"), ~ replace_na(., 0))) %>% 
+  mutate(across(starts_with("drug_"), ~ factor(.)))
+
+# STEP 11: Selecting essential columns and converting all as a factor
+Final <- out %>% 
+  select(`EU Local Number`,
+         `Primary Source Country for Regulatory Purposes`,
+         `Patient Age Group`,
+         `Patient Sex`,
+         suicide_any_flag,
+         investigated_drug_duration_days,
+         investigated_drug_dose_mg,
+         other_drugs,
+         n_other_drugs,
+         starts_with("drug_")) %>% 
+   mutate(across(where(is.character), as.factor))
+  
+# STEP 12: Saving the final database into the csv for any external analysis
+write.csv(Final, file="Final_standardized.csv", row.names = FALSE, quote = TRUE)
+```
+
+```{r}
+# === All possible records approach ===
+
+# AutoML analysis
+
+# Starting h2o cluster
+h2o.init(max_mem_size = "4G") # Allocate 4 GB of RAM (adjust to your computer)
+
+# Conversion the data frame ("Final") to h2o Frame
+Final_h2o <- as.h2o(Final)
+
+# Ensuring that the target column is a factor (for classification)
+Final_h2o$suicide_any_flag <- as.factor(Final_h2o$suicide_any_flag)
+
+# Automated balanced splitting the database (80% training, 20% testing)
+splits <- h2o.splitFrame(
+  data = Final_h2o,
+  ratios = 0.8,      # 80% training
+  seed = 1234
+)
+
+train <- splits[[1]]
+test  <- splits[[2]]
+
+# Selecting "x" as predictive columns (all except suicide_any_flag)
+y <- "suicide_any_flag" # Change to the ADR you are interested in! The same name as in STEP 4!
+x <- setdiff(names(Final_h2o), c(y, "EU Local Number", "other_drugs"))
+
+# Running AutoML (with cross-validation)
+AutoML <- h2o.automl(
+  x = x,
+  y = y,
+  training_frame = train,
+  max_runtime_secs = 600, # Time of analysis in seconds. Modify as needed!
+  max_models = 10, # Max number of investigated models. Modify as needed!
+  seed = 1234,
+  balance_classes = TRUE,
+  class_sampling_factors = c(1, 3),
+  exclude_algos = c("StackedEnsemble", "DeepLearning"), # Set excluded algorithms
+  nfolds = 5, # 5-fold cross-validation. Modify as needed or delete to analysis without cross-validation)!
+  sort_metric = "mean_per_class_error"  # or "aucpr" as a best metrics for binary problems
+)
+
+# Presenting the results Leaderboard
+Leaderboard <- AutoML@leaderboard
+print(Leaderboard)
+
+# Getting the best model
+best_model <- h2o.getModel(as.data.frame(AutoML@leaderboard$model_id)[1,1])
+
+# Model evaluation on the testing dataset
+perf_test <- h2o.performance(best_model, newdata = test)
+
+# Precision-Recall curve for checking the manual threshold
+pr_metrics <- h2o.metric(perf_test)
+plot(pr_metrics$threshold, pr_metrics$recall, type = "l", col = "blue", ylim = c(0,1),
+     xlab = "Threshold", ylab = "Metric value", main = "Precision & Recall vs Threshold")
+lines(pr_metrics$threshold, pr_metrics$precision, col = "red")
+legend("right", legend = c("Recall", "Precision"), col = c("blue", "red"), lty = 1)
+
+# === Threshold tuning section ===
+
+# Threshold that maximizes F1
+opt_th <- h2o.find_threshold_by_max_metric(perf_test, "f1")
+cat("Optimal threshold (max F1):", round(opt_th, 3), "\n")
+
+# Confusion matrix at optimal F1 threshold
+cm_at_opt <- h2o.confusionMatrix(perf_test, thresholds = opt_th)
+cat("\nConfusion Matrix at optimal F1 threshold:\n")
+print(cm_at_opt)
+
+# Confusion matrix at LOWER (manually set) threshold to boost recall (e.g. 0.09)
+fixed_th <- 0.09 # Test different values manually
+cm_low <- h2o.confusionMatrix(perf_test, thresholds = fixed_th)
+cat("\nConfusion Matrix at threshold = 0.09 (higher recall):\n")
+print(cm_low)
+
+# ================================
+
+# Other metrics
+metrics_fixed <- h2o.metric(perf_test) %>%
+  dplyr::filter(abs(threshold - fixed_th) == min(abs(threshold - fixed_th))) %>%
+  dplyr::select(threshold, f1, precision, recall, accuracy, specificity, tpr, fpr)
+
+cat("\nMetrics near threshold = 0.09:\n")
+print(metrics_fixed)
+auc_test <- h2o.auc(perf_test)            # AUC
+auc_test
+aucpr_test <- h2o.aucpr(perf_test)        # AUCpr
+aucpr_test
+
+# Precision-Recall curve with threshold marked
+pr_metrics <- h2o.metric(perf_test)
+
+plot(pr_metrics$threshold, pr_metrics$recall, type = "l", col = "blue", ylim = c(0,1),
+     xlab = "Threshold", ylab = "Metric value", main = "Precision & Recall vs Threshold")
+lines(pr_metrics$threshold, pr_metrics$precision, col = "red")
+abline(v = fixed_th, lty = 2, col = "darkgreen", lwd = 2)
+text(fixed_th, 0.5, labels = paste0("Threshold = ", fixed_th), pos = 4, col = "darkgreen")
+legend("right", legend = c("Recall", "Precision", "Chosen threshold"), 
+       col = c("blue", "red", "darkgreen"), lty = c(1,1,2))
+
+# Sensitivity–Specificity curve
+plot(perf_test, type = "pr", col = "blue", main = "Sensitivity–Specificity Curve")
+lines(perf_test@metrics$threshold, perf_test@metrics$fpr, col = "red")
+abline(v = fixed_th, lty = 2, col = "darkgreen")
+legend("right", legend=c("Sensitivity (TPR)", "1 - Specificity (FPR)"),
+       col=c("blue", "red"), lty=1)
+
+# Lift and Gain Curves
+pred_df <- as.data.frame(h2o.predict(best_model, test))
+pred_df$actual <- as.vector(test[[y]])
+pred_df$prob <- pred_df$p1
+
+lift_df <- pred_df %>%
+  arrange(desc(prob)) %>%
+  mutate(
+    decile = ntile(prob, 10)
+  ) %>%
+  group_by(decile) %>%
+  summarise(
+    avg_prob = mean(prob),
+    total = n(),
+    positives = sum(as.numeric(as.character(actual)) == 1)
+  ) %>%
+  arrange(desc(decile)) %>%
+  mutate(
+    cumulative_positives = cumsum(positives),
+    cumulative_perc_positives = cumulative_positives / sum(positives),
+    cumulative_perc_records = cumsum(total) / sum(total),
+    lift = cumulative_perc_positives / cumulative_perc_records
+  )
+
+# Cumulative Gain curve
+ggplot(lift_df, aes(x = cumulative_perc_records, y = cumulative_perc_positives)) +
+  geom_line(color = "blue", size = 1.2) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "gray") +
+  labs(title = "Cumulative Gain Curve", x = "% of population", y = "% of positive cases captured") +
+  theme_minimal()
+
+# Lift curve
+ggplot(lift_df, aes(x = cumulative_perc_records, y = lift)) +
+  geom_line(color = "red", size = 1.2) +
+  geom_hline(yintercept = 1, linetype = "dashed", color = "gray") +
+  labs(title = "Lift Curve", x = "% of population", y = "Lift (vs random)") +
+  theme_minimal()
+
+# === Model interpretation ===
+
+# Extract SHAP contributions directly
+contributions <- h2o.predict_contributions(best_model, test)
+contributions_df <- as.data.frame(contributions)
+
+# Remove the BiasTerm column if it exists
+if ("BiasTerm" %in% names(contributions_df)) {
+  contributions_df <- contributions_df %>% select(-BiasTerm)
+}
+
+# Get original feature values
+test_df <- as.data.frame(test)
+
+# Keep only the features that are in the model
+feature_names <- names(contributions_df)
+test_features <- test_df[, feature_names, drop = FALSE]
+
+# Define continuous variables
+continuous_vars <- c("investigated_drug_duration_days", 
+                    "investigated_drug_dose_mg", 
+                    "n_other_drugs")
+
+# Prepare data for plotting
+# Convert to long format
+shap_long <- contributions_df %>%
+  mutate(row_id = row_number()) %>%
+  pivot_longer(cols = -row_id, names_to = "feature", values_to = "shap_value")
+
+# Add feature values - convert all to character first to allow combining
+test_features_processed <- test_features %>%
+  mutate(across(everything(), as.character))
+
+feature_long <- test_features_processed %>%
+  mutate(row_id = row_number()) %>%
+  pivot_longer(cols = -row_id, names_to = "feature", values_to = "feature_value")
+
+# Combine SHAP values with feature values
+plot_data <- shap_long %>%
+  left_join(feature_long, by = c("row_id", "feature"))
+
+# Add variable type indicator
+plot_data <- plot_data %>%
+  mutate(is_continuous = feature %in% continuous_vars)
+
+# For categorical variables, convert to factor if not already
+plot_data <- plot_data %>%
+  mutate(feature_value_cat = if_else(is_continuous, 
+                                      NA_character_, 
+                                      as.character(feature_value)),
+         feature_value_num = if_else(is_continuous, 
+                                      as.numeric(feature_value), 
+                                      NA_real_))
+
+# Normalize continuous values per feature to 0-1 range
+plot_data <- plot_data %>%
+  group_by(feature) %>%
+  mutate(feature_value_normalized = if_else(is_continuous,
+                                             (feature_value_num - min(feature_value_num, na.rm = TRUE)) / 
+                                             (max(feature_value_num, na.rm = TRUE) - min(feature_value_num, na.rm = TRUE)),
+                                             NA_real_)) %>%
+  ungroup()
+
+# Calculate mean absolute SHAP value for each feature (for ordering)
+feature_importance <- plot_data %>%
+  group_by(feature) %>%
+  summarise(mean_abs_shap = mean(abs(shap_value), na.rm = TRUE)) %>%
+  arrange(desc(mean_abs_shap))
+
+# Create map of factors' names to rename it on the graphs (If needed)
+name_map <- c(
+  "Primary.Source.Country.for.Regulatory.Purposes" = "Primary Source Country",
+  "Patient.Age.Group" = "Patient Age Group",
+  "Patient.Sex" = "Gender",
+  "investigated_drug_dose_mg"       = "Sertraline Dosage [mg]",
+  "n_other_drugs"                   = "Concomitant Drug Number",
+  "investigated_drug_duration_days" = "Sertraline Duration [days]",
+  "drug_quetiapine" = "Quetiapine",
+  "drug_alprazolam" = "Alprazolam",
+  "drug_aripiprazole" = "Aripiprazole",
+  "drug_mirtazapine" = "Mirtazapine",
+  "drug_lorazepam" = "Lorazepam",
+  "drug_trazodone" = "Trazodone",
+  "drug_clozapine" = "Clozapine",
+  "drug_paroxetine" = "Paroxetine",
+  "drug_diazepam" = "Diazepam",
+  "drug_tramadol" = "Tramadol",
+  "drug_escitalopram" = "Escitalopram",
+  "drug_atorvastatin" = "Atorvastatin",
+  "drug_amitriptyline" = "Amitriptyline",
+  "drug_zopiclone" = "Zopiclone",
+  "drug_paracetamol" = "Paracetamol",
+  "drug_risperidone" = "Risperidone",
+  "drug_olanzapine" = "Olanzapine",
+  "drug_clonazepam" = "Clonazepam",
+  "drug_venlafaxine" = "Venlafaxine",
+  "drug_pregabalin" = "Pregabalin",
+  "drug_lamotrigine" = "Lamotrigine",
+  "drug_valproic_acid" = "Valproic acid",
+  "drug_gabapentin" = "Gabapentin",
+  "drug_zolpidem" = "Zolpidem",
+  "drug_acetylsalicylic_acid" = "Acetylsalicylic acid",
+  "drug_bupropion" = "Bupropion"
+  # ... 'original_name' = 'new_name'
+)
+
+feature_importance <- feature_importance %>%
+  mutate(feature = recode(feature, !!!name_map))
+
+plot_data <- plot_data %>%
+  mutate(feature = recode(feature, !!!name_map))
+
+
+# Select top 15 features
+top_features <- feature_importance$feature[1:min(15, nrow(feature_importance))]
+
+# Filter data for top features and set factor levels to maintain order
+plot_data_top15 <- plot_data %>%
+  filter(feature %in% top_features) %>%
+  mutate(feature = factor(feature, levels = top_features))
+
+# Changing flags to 0 = "No" and 1 = "Yes"
+plot_data_top15 <- plot_data_top15 %>%
+  mutate(feature_value_cat = recode(feature_value_cat,
+                                    `0` = "No",
+                                    `1` = "Yes"))
+
+# Define the final order for the legend
+legend_order_updated <- c(
+  # Age groups
+  "0-1 Month", "2 Months - 2 Years", "3-11 Years", "12-17 Years", "18-64 Years", "65-85 Years", "More than 85 Years",
+  # Primary ICSR Source
+  "European Economic Area", "Non European Economic Area",
+  # Gender
+  "Male", "Female",
+  # No/Yes devoted to coadministered drugs
+  "No", "Yes",
+  #Other
+  "Not Specified"
+)
+
+# Apply the final order to the data by converting to a factor
+present_levels <- intersect(legend_order_updated, unique(plot_data_top15$feature_value_cat))
+plot_data_top15 <- plot_data_top15 %>%
+  mutate(feature_value_cat = factor(feature_value_cat, levels = present_levels))
+
+
+# Create the color palette AFTER all data modifications are complete
+final_categories <- levels(plot_data_top15$feature_value_cat)
+n_categories <- length(final_categories)
+
+# Colour palette align with blue-yellow-red gradient for continous values
+base_colors <- c(
+  "#4575B4",
+  "#74ADD1",
+  "#5E4FA2",
+  "#DF65B0",
+  "#9E0142",
+  "#E7298A",
+  "#FDAE61",
+  "#FFFFBF",
+  "#D73027",
+  "#A50026",
+  "#2C7BB6",
+  "#54BDF2",
+  "#66BD63",
+  "#1A9850",
+  "#006837",
+  "#98D022" 
+)
+
+base_colors <- rep(base_colors, length.out = n_categories)
+final_color_palette <- setNames(base_colors[seq_len(n_categories)], final_categories)
+
+# SHAP graphics similar to the Python
+shap_plot_enhanced <- ggplot(plot_data_top15, aes(x = shap_value, y = feature)) +
+  # Categorical features
+  geom_point(data = filter(plot_data_top15, !is_continuous),
+             aes(color = feature_value_cat, 
+                 alpha = abs(shap_value)), 
+             size = 2.5,
+             position = position_jitter(height = 0.2, seed = 123)) +
+  # Make the legend items shorter to decrease spacing
+  scale_color_manual(
+    values = final_color_palette,
+    name = "Categories",
+    drop = FALSE,
+    na.value = "grey50",
+    guide = guide_legend(ncol = 3, 
+                         byrow = TRUE, 
+                         title.position = "top", 
+                         keyheight = unit(2, "mm"), 
+                         keywidth = unit(2, "mm"))
+  ) +
+  
+  new_scale_color() +
+  
+  # Continuous features
+  geom_point(data = filter(plot_data_top15, is_continuous),
+             aes(color = feature_value_normalized,
+                 alpha = abs(shap_value)), 
+             size = 2.5,
+             position = position_jitter(height = 0.2, seed = 123)) +
+  # Make the colorbar shorter
+  scale_color_gradient2(
+    name = "Normalized\nValue",
+    low = "#4575B4",
+    mid = "#FFFFBF",
+    high = "#D73027",
+    midpoint = 0.5,
+  na.value = "grey50",
+  guide = guide_colorbar(direction = "vertical", 
+                         title.position = "top",
+                         barwidth = unit(0.5, "cm"), 
+                         barheight = unit(1.8, "cm"))
+  ) +
+  
+  
+  # Hide the legend for alpha (transparency)
+  scale_alpha_continuous(range = c(0.3, 0.9), guide = "none") +
+  
+  geom_vline(xintercept = 0, 
+             linetype = "dashed", 
+             color = "gray50", 
+             size = 0.5) +
+  
+  coord_cartesian(xlim = c(-3, 3)) +
+  
+  labs(title = "SHAP Summary Plot - Top 15 Features",
+       subtitle = "Features ordered by importance | Categorical: distinct colors\nContinuous: normalized gradient | Transparency coresponds to magnitude of impact",
+       x = "SHAP value (impact on model output)",
+       y = "") +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(size = 16, face = "bold", hjust = 0.5),
+    plot.subtitle = element_text(size = 10, color = "gray40", hjust = 0.5),
+    
+    # Add margin to the plot to give legend some space
+    plot.margin = unit(c(20, 20, 20, 20), "pt"), # top, right, bottom, left
+    
+    axis.text = element_text(size = 11),
+    axis.text.y = element_text(hjust = 1),
+    axis.title = element_text(size = 12),
+    
+    legend.position = "bottom",
+    legend.box = "horizontal",
+    legend.title = element_text(size = 10, face = "bold", hjust = 0.5),
+    legend.spacing.x = unit(0.1, "cm"),
+    legend.spacing.y = unit(0.1, "cm"),
+    
+    panel.grid.major.y = element_line(color = "gray90"),
+    panel.grid.minor = element_blank()
+  ) +
+  scale_y_discrete(limits = rev(levels(plot_data_top15$feature)))
+
+print(shap_plot_enhanced)
+
+ggsave("SHAP_summary_plot.svg", shap_plot_enhanced, width = 9, height = 6, units = "in", device = "svg")
+
+# Create a feature importance bar plot
+importance_plot <- ggplot(feature_importance[1:15,], 
+                         aes(x = reorder(feature, mean_abs_shap), y = mean_abs_shap)) +
+  geom_col(fill = "#3182bd", alpha = 0.8) +
+  coord_flip() +
+  labs(title = "Feature Importance (Mean |SHAP value|)",
+       x = "",
+       y = "Mean absolute SHAP value") +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(size = 14, face = "bold"),
+    axis.text = element_text(size = 10)
+  )
+
+print(importance_plot)
+```
+
+```{r}
+# === Randomly excluded "0" records approach (Undersampling) - Modified for SHAP plot consistency ===
+
+set.seed(1234)
+
+# Calculate how many class 0 cases you want to leave (e.g., 1x more than class 1). Class 1 = "suicide"
+n_class1 <- sum(Final$suicide_any_flag == 1)
+n_class0_keep <- n_class1 * 1  # Modify as needed
+
+# Random undersampling of class 0
+Final_balanced <- Final %>%
+  group_by(suicide_any_flag) %>%
+  group_modify(~ {
+    if (.y$suicide_any_flag == 0) {
+      slice_sample(.x, n = n_class0_keep)
+    } else {
+      .x
+    }
+  }) %>%
+  ungroup()
+
+# Check the new balance
+table(Final_balanced$suicide_any_flag)
+
+# Conversion the balanced data frame to h2o Frame
+Final_bal_h2o <- as.h2o(Final_balanced)
+
+# Ensure target column is a factor
+Final_bal_h2o$suicide_any_flag <- as.factor(Final_bal_h2o$suicide_any_flag)
+
+# Balanced splitting (80% train, 20% test)
+splits_bal <- h2o.splitFrame(
+  data = Final_bal_h2o,
+  ratios = 0.8,
+  seed = 1234
+)
+
+train_bal <- splits_bal[[1]]
+test_bal  <- splits_bal[[2]]
+
+# Select predictors
+y <- "suicide_any_flag"
+x <- setdiff(names(Final_bal_h2o), c(y, "EU Local Number", "other_drugs"))
+
+# Run AutoML with same settings as the first approach (excluding DeepLearning and StackedEnsemble)
+AutoML_bal <- h2o.automl(
+  x = x,
+  y = y,
+  training_frame = train_bal,
+  max_runtime_secs = 600,
+  max_models = 10,
+  seed = 1234,
+  balance_classes = TRUE,
+  exclude_algos = c("StackedEnsemble", "DeepLearning"),
+  nfolds = 5,
+  sort_metric = "mean_per_class_error"
+)
+
+# Leaderboard and best model
+Leaderboard_bal <- AutoML_bal@leaderboard
+print(Leaderboard_bal)
+best_model_bal <- h2o.getModel(as.data.frame(AutoML_bal@leaderboard$model_id)[1,1])
+
+# Model performance on test set
+perf_test_bal <- h2o.performance(best_model_bal, newdata = test_bal)
+
+# Precision-Recall Curve
+pr_metrics_bal <- h2o.metric(perf_test_bal)
+plot(pr_metrics_bal$threshold, pr_metrics_bal$recall, type = "l", col = "blue", ylim = c(0,1),
+     xlab = "Threshold", ylab = "Metric value", main = "Precision & Recall vs Threshold (Balanced)")
+lines(pr_metrics_bal$threshold, pr_metrics_bal$precision, col = "red")
+legend("right", legend = c("Recall", "Precision"), col = c("blue", "red"), lty = 1)
+
+# Threshold tuning
+opt_th_bal <- h2o.find_threshold_by_max_metric(perf_test_bal, "f1")
+cat("Optimal threshold (max F1, undersampled):", round(opt_th_bal, 3), "\n")
+cm_at_opt_bal <- h2o.confusionMatrix(perf_test_bal, thresholds = opt_th_bal)
+cat("\nConfusion Matrix at optimal F1 threshold (undersampled):\n")
+print(cm_at_opt_bal)
+
+fixed_th_bal <- 0.48
+cm_hi_bal <- h2o.confusionMatrix(perf_test_bal, thresholds = fixed_th_bal)
+cat("\nConfusion Matrix at threshold = 0.48 (undersampled, higher recall):\n")
+print(cm_hi_bal)
+
+metrics_fixed_bal <- h2o.metric(perf_test_bal) %>%
+  dplyr::filter(abs(threshold - fixed_th_bal) == min(abs(threshold - fixed_th_bal))) %>%
+  dplyr::select(threshold, f1, precision, recall, accuracy, specificity, tpr, fpr)
+
+cat("\nMetrics near threshold = 0.48:\n")
+print(metrics_fixed_bal)
+
+auc_test_bal <- h2o.auc(perf_test_bal)
+aucpr_test_bal <- h2o.aucpr(perf_test_bal)
+cat("AUC:", auc_test_bal, "\nAUCPR:", aucpr_test_bal, "\n")
+
+# Precision-Recall curve with marked threshold
+pr_metrics_bal <- h2o.metric(perf_test_bal)
+plot(pr_metrics_bal$threshold, pr_metrics_bal$recall, type = "l", col = "blue", ylim = c(0,1),
+     xlab = "Threshold", ylab = "Metric value", main = "Precision & Recall vs Threshold (Balanced)")
+lines(pr_metrics_bal$threshold, pr_metrics_bal$precision, col = "red")
+abline(v = fixed_th_bal, lty = 2, col = "darkgreen", lwd = 2)
+text(fixed_th_bal, 0.5, labels = paste0("Threshold = ", fixed_th_bal), pos = 4, col = "darkgreen")
+legend("right", legend = c("Recall", "Precision", "Chosen threshold"), 
+       col = c("blue", "red", "darkgreen"), lty = c(1,1,2))
+
+# Sensitivity–Specificity curve
+plot(perf_test_bal, type = "pr", col = "blue", main = "Sensitivity–Specificity Curve (Balanced)")
+lines(perf_test_bal@metrics$threshold, perf_test_bal@metrics$fpr, col = "red")
+abline(v = fixed_th_bal, lty = 2, col = "darkgreen")
+legend("right", legend=c("Sensitivity (TPR)", "1 - Specificity (FPR)"),
+       col=c("blue", "red"), lty=1)
+
+# Lift and Gain Curves
+pred_df_bal <- as.data.frame(h2o.predict(best_model_bal, test_bal))
+pred_df_bal$actual <- as.vector(test_bal[[y]])
+pred_df_bal$prob <- pred_df_bal$p1
+
+lift_df_bal <- pred_df_bal %>%
+  arrange(desc(prob)) %>%
+  mutate(decile = ntile(prob, 10)) %>%
+  group_by(decile) %>%
+  summarise(
+    avg_prob = mean(prob),
+    total = n(),
+    positives = sum(as.numeric(as.character(actual)) == 1)
+  ) %>%
+  arrange(desc(decile)) %>%
+  mutate(
+    cumulative_positives = cumsum(positives),
+    cumulative_perc_positives = cumulative_positives / sum(positives),
+    cumulative_perc_records = cumsum(total) / sum(total),
+    lift = cumulative_perc_positives / cumulative_perc_records
+  )
+
+ggplot(lift_df_bal, aes(x = cumulative_perc_records, y = cumulative_perc_positives)) +
+  geom_line(color = "blue", size = 1.2) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "gray") +
+  labs(title = "Cumulative Gain Curve (Balanced)", x = "% of population", y = "% of positive cases captured") +
+  theme_minimal()
+
+ggplot(lift_df_bal, aes(x = cumulative_perc_records, y = lift)) +
+  geom_line(color = "red", size = 1.2) +
+  geom_hline(yintercept = 1, linetype = "dashed", color = "gray") +
+  labs(title = "Lift Curve (Balanced)", x = "% of population", y = "Lift (vs random)") +
+  theme_minimal()
+
+# === Model interpretation for Balanced Model (with consistent SHAP plot) ===
+
+contributions_bal <- h2o.predict_contributions(best_model_bal, test_bal)
+contributions_df_bal <- as.data.frame(contributions_bal)
+
+if ("BiasTerm" %in% names(contributions_df_bal)) {
+  contributions_df_bal <- contributions_df_bal %>% select(-BiasTerm)
+}
+
+test_df_bal <- as.data.frame(test_bal)
+feature_names_bal <- names(contributions_df_bal)
+test_features_bal <- test_df_bal[, feature_names_bal, drop = FALSE]
+
+# Variables considered continuous
+continuous_vars <- c("investigated_drug_duration_days", 
+                    "investigated_drug_dose_mg", 
+                    "n_other_drugs")
+
+shap_long_bal <- contributions_df_bal %>%
+  mutate(row_id = row_number()) %>%
+  pivot_longer(cols = -row_id, names_to = "feature", values_to = "shap_value")
+
+test_features_processed_bal <- test_features_bal %>%
+  mutate(across(everything(), as.character))
+
+feature_long_bal <- test_features_processed_bal %>%
+  mutate(row_id = row_number()) %>%
+  pivot_longer(cols = -row_id, names_to = "feature", values_to = "feature_value")
+
+plot_data_bal <- shap_long_bal %>%
+  left_join(feature_long_bal, by = c("row_id", "feature")) %>%
+  mutate(is_continuous = feature %in% continuous_vars) %>%
+  mutate(
+    feature_value_cat = if_else(is_continuous, NA_character_, as.character(feature_value)),
+    feature_value_num = if_else(is_continuous, as.numeric(feature_value), NA_real_)
+  ) %>%
+  group_by(feature) %>%
+  mutate(feature_value_normalized = if_else(is_continuous,
+    (feature_value_num - min(feature_value_num, na.rm = TRUE)) / 
+    (max(feature_value_num, na.rm = TRUE) - min(feature_value_num, na.rm = TRUE)),
+    NA_real_)) %>%
+  ungroup()
+
+feature_importance_bal <- plot_data_bal %>%
+  group_by(feature) %>%
+  summarise(mean_abs_shap = mean(abs(shap_value), na.rm = TRUE)) %>%
+  arrange(desc(mean_abs_shap))
+
+# Map factor names to new names (same as original)
+name_map <- c(
+  "Primary.Source.Country.for.Regulatory.Purposes" = "Primary Source Country",
+  "Patient.Age.Group" = "Patient Age Group",
+  "Patient.Sex" = "Gender",
+  "investigated_drug_dose_mg"       = "Sertraline Dosage [mg]",
+  "n_other_drugs"                   = "Concomitant Drug Number",
+  "investigated_drug_duration_days" = "Sertraline Duration [days]",
+  "drug_quetiapine" = "Quetiapine",
+  "drug_alprazolam" = "Alprazolam",
+  "drug_aripiprazole" = "Aripiprazole",
+  "drug_mirtazapine" = "Mirtazapine",
+  "drug_lorazepam" = "Lorazepam",
+  "drug_trazodone" = "Trazodone",
+  "drug_clozapine" = "Clozapine",
+  "drug_paroxetine" = "Paroxetine",
+  "drug_diazepam" = "Diazepam",
+  "drug_tramadol" = "Tramadol",
+  "drug_escitalopram" = "Escitalopram",
+  "drug_atorvastatin" = "Atorvastatin",
+  "drug_amitriptyline" = "Amitriptyline",
+  "drug_zopiclone" = "Zopiclone",
+  "drug_paracetamol" = "Paracetamol",
+  "drug_risperidone" = "Risperidone",
+  "drug_olanzapine" = "Olanzapine",
+  "drug_clonazepam" = "Clonazepam",
+  "drug_venlafaxine" = "Venlafaxine",
+  "drug_pregabalin" = "Pregabalin",
+  "drug_lamotrigine" = "Lamotrigine",
+  "drug_valproic_acid" = "Valproic acid",
+  "drug_gabapentin" = "Gabapentin",
+  "drug_zolpidem" = "Zolpidem",
+  "drug_acetylsalicylic_acid" = "Acetylsalicylic acid",
+  "drug_bupropion" = "Bupropion"
+)
+
+feature_importance_bal <- feature_importance_bal %>%
+  mutate(feature = recode(feature, !!!name_map))
+
+plot_data_bal <- plot_data_bal %>%
+  mutate(feature = recode(feature, !!!name_map))
+
+top_features_bal <- feature_importance_bal$feature[1:min(15, nrow(feature_importance_bal))]
+
+plot_data_top15_bal <- plot_data_bal %>%
+  filter(feature %in% top_features_bal) %>%
+  mutate(feature = factor(feature, levels = top_features_bal))
+
+# Recode 0/1 flags to No/Yes, same as original
+plot_data_top15_bal <- plot_data_top15_bal %>%
+  mutate(feature_value_cat = recode(feature_value_cat,
+                                    `0` = "No",
+                                    `1` = "Yes"))
+
+# Define legend order (same as original)
+legend_order_updated <- c(
+  "0-1 Month", "2 Months - 2 Years", "3-11 Years", "12-17 Years", "18-64 Years", "65-85 Years", "More than 85 Years",
+  "European Economic Area", "Non European Economic Area",
+  "Male", "Female",
+  "No", "Yes",
+  "Not Specified"
+)
+
+present_levels_bal <- intersect(legend_order_updated, unique(plot_data_top15_bal$feature_value_cat))
+
+plot_data_top15_bal <- plot_data_top15_bal %>%
+  mutate(feature_value_cat = factor(feature_value_cat, levels = present_levels_bal))
+
+# Color palette to match original
+final_categories_bal <- levels(plot_data_top15_bal$feature_value_cat)
+n_categories_bal <- length(final_categories_bal)
+
+base_colors <- c(
+  "#4575B4",
+  "#74ADD1",
+  "#5E4FA2",
+  "#DF65B0",
+  "#9E0142",
+  "#E7298A",
+  "#FDAE61",
+  "#FFFFBF",
+  "#D73027",
+  "#A50026",
+  "#2C7BB6",
+  "#54BDF2",
+  "#66BD63",
+  "#1A9850",
+  "#006837",
+  "#98D022" 
+)
+
+base_colors <- rep(base_colors, length.out = n_categories_bal)
+final_color_palette_bal <- setNames(base_colors[seq_len(n_categories_bal)], final_categories_bal)
+
+# SHAP summary plot consistent with previous style
+shap_plot_enhanced_bal <- ggplot(plot_data_top15_bal, aes(x = shap_value, y = feature)) +
+  geom_point(data = filter(plot_data_top15_bal, !is_continuous),
+             aes(color = feature_value_cat, alpha = abs(shap_value)),
+             size = 2.5,
+             position = position_jitter(height = 0.2, seed = 123)) +
+  scale_color_manual(
+    values = final_color_palette_bal,
+    name = "Categories",
+    drop = FALSE,
+    na.value = "grey50",
+    guide = guide_legend(ncol = 3, byrow = TRUE, title.position = "top", keyheight = unit(2, "mm"), keywidth = unit(2, "mm"))
+  ) +
+  new_scale_color() +
+  geom_point(data = filter(plot_data_top15_bal, is_continuous),
+             aes(color = feature_value_normalized, alpha = abs(shap_value)),
+             size = 2.5,
+             position = position_jitter(height = 0.2, seed = 123)) +
+  scale_color_gradient2(
+    name = "Normalized\nValue",
+    low = "#4575B4",
+    mid = "#FFFFBF",
+    high = "#D73027",
+    midpoint = 0.5,
+    na.value = "grey50",
+    guide = guide_colorbar(direction = "vertical", title.position = "top", barwidth = unit(0.5, "cm"), barheight = unit(1.8, "cm"))
+  ) +
+  scale_alpha_continuous(range = c(0.3, 0.9), guide = "none") +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "gray50", size = 0.5) +
+  coord_cartesian(xlim = c(-3, 3)) +
+  labs(
+    title = "SHAP Summary Plot - Top 15 Features (Balanced Model)",
+    subtitle = "Features ordered by importance | Categorical: distinct colors\nContinuous: normalized gradient | Transparency corresponds to magnitude of impact",
+    x = "SHAP value (impact on model output)",
+    y = ""
+  ) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(size = 16, face = "bold", hjust = 0.5),
+    plot.subtitle = element_text(size = 10, color = "gray40", hjust = 0.5),
+    plot.margin = unit(c(0, 20, 20, 20), "pt"),
+    axis.text = element_text(size = 11),
+    axis.text.y = element_text(hjust = 1),
+    axis.title = element_text(size = 12),
+    legend.position = "bottom",
+    legend.box = "horizontal",
+    legend.title = element_text(size = 10, face = "bold", hjust = 0.5),
+    legend.spacing.x = unit(0.1, "cm"),
+    legend.spacing.y = unit(0.1, "cm"),
+    panel.grid.major.y = element_line(color = "gray90"),
+    panel.grid.minor = element_blank()
+  ) +
+  scale_y_discrete(limits = rev(levels(plot_data_top15_bal$feature)))
+
+print(shap_plot_enhanced_bal)
+
+ggsave("SHAP_summary_plot_bal.svg", shap_plot_enhanced_bal, width = 9, height = 6, units = "in", device = "svg")
+
+# Feature importance bar plot
+importance_plot_bal <- ggplot(feature_importance_bal[1:15,], aes(x = reorder(feature, mean_abs_shap), y = mean_abs_shap)) +
+  geom_col(fill = "#3182bd", alpha = 0.8) +
+  coord_flip() +
+  labs(
+    title = "Feature Importance (Mean |SHAP value|) - Balanced Model",
+    x = "",
+    y = "Mean absolute SHAP value"
+  ) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(size = 14, face = "bold"),
+    axis.text = element_text(size = 10)
+  )
+
+print(importance_plot_bal)
+```
+
+```{r}
+# Shutting down the h2o
+h2o.shutdown(prompt = FALSE)
+```
+
+```{r}
+library(patchwork)
+# Combined graph with SHAPs for both models
+p1_no_legend <- shap_plot_enhanced + theme(legend.position = "none")
+p2 <- shap_plot_enhanced_bal
+
+final_plot <- p1_no_legend / p2
+
+ggsave("SHAP_summary_plot_combined.svg", final_plot, width = 9, height = 12, units = "in", device = "svg", dpi=300)
+```
+
